@@ -32,6 +32,11 @@ def sender(address, outbox, source):
             time.sleep(0.1)
 
 
+def covered(clock, other):
+    """Component-wise <=. A missing counter is zero."""
+    return all(count <= other.get(node, 0) for node, count in clock.items())
+
+
 class Node:
     def __init__(self, name, peers):
         self.name = name
@@ -41,6 +46,8 @@ class Node:
         self.lamport = 0
         self.vc = Counter()
         self.log = []
+        self.seen = Counter()  # Counts delivered messages by author, not clock ticks.
+        self.pending = []
 
     def broadcast(self, kind, data):
         for outbox in self.queues.values():
@@ -53,9 +60,27 @@ class Node:
         self.vc[self.name] += 1
         message = {"from": self.name, "text": text,
                    "lamport": self.lamport, "vc": dict(self.vc)}
+        self.broadcast("chat", {"seen": dict(self.seen), "message": message})
         self.log.append(message)
-        self.broadcast("chat", message)
+        self.seen[self.name] += 1
+        self.deliver_ready()
         return message
+
+    def deliver_ready(self):
+        # A delivery may unblock messages from a different sender. Recheck until stable.
+        while self.pending:
+            for i, packet in enumerate(self.pending):
+                if covered(packet["seen"], self.seen):
+                    break
+            else:
+                return
+            message = self.pending.pop(i)["message"]
+            self.lamport = max(self.lamport, message["lamport"]) + 1
+            for node, count in message["vc"].items():
+                self.vc[node] = max(self.vc[node], count)
+            self.vc[self.name] += 1
+            self.log.append(message)
+            self.seen[message["from"]] += 1
 
     def receive(self, packet):
         source, seq = packet["source"], packet["seq"]
@@ -68,11 +93,8 @@ class Node:
 
         kind, data = packet["kind"], packet["data"]
         if kind == "chat":
-            self.lamport = max(self.lamport, data["lamport"]) + 1
-            for node, count in data["vc"].items():
-                self.vc[node] = max(self.vc[node], count)
-            self.vc[self.name] += 1
-            self.log.append(data)
+            self.pending.append(data)
+            self.deliver_ready()
         else:
             raise ValueError("unknown packet kind")
         self.received[source] = seq
