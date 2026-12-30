@@ -33,6 +33,24 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(self.c.say("answer")["lamport"], 5)
         self.assertEqual(len(self.c.log), 3)  # Equal text can be a different send.
 
+    def test_overlapping_snapshots_and_lost_ack(self):
+        self.assertEqual(self.c.handle("GET", "/snapshot/unknown", {})[0], 404)
+        self.c.record("s1")
+        self.c.receive(packet("node-b", 1, "marker", "s1"))
+        payment = packet("node-a", 1, "transfer", 15)
+        self.c.receive(payment)
+        self.c.record("s2")
+        self.c.receive(payment)
+        self.c.receive(packet("node-a", 2, "marker", "s1"))
+        self.c.receive(packet("node-b", 2, "transfer", 10))
+        self.c.receive(packet("node-b", 3, "marker", "s2"))
+        self.c.receive(packet("node-a", 3, "marker", "s2"))
+        self.assertEqual(self.c.balance, 1025)
+        self.assertEqual(self.c.snapshots["s1"].result(), {
+            "done": True, "balance": 1000, "in_flight": {"node-a": [15], "node-b": []}})
+        self.assertEqual(self.c.snapshots["s2"].result(), {
+            "done": True, "balance": 1015, "in_flight": {"node-a": [], "node-b": [10]}})
+
     def test_reordered_writes_and_independent_keys(self):
         versions = [{"value": "a", "vc": {"node-a": 1}},
                     {"value": "b", "vc": {"node-b": 1}},

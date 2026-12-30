@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections import Counter
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +38,19 @@ def covered(clock, other):
     return all(count <= other.get(node, 0) for node, count in clock.items())
 
 
+class Snapshot:
+    """A saved balance and the state of each incoming channel."""
+
+    def __init__(self, balance, peers):
+        self.balance = balance
+        self.open_channels = set(peers)
+        self.in_flight = {peer: [] for peer in peers}
+
+    def result(self):
+        return {"done": not self.open_channels, "balance": self.balance,
+                "in_flight": {p: amounts.copy() for p, amounts in self.in_flight.items()}}
+
+
 class Node:
     def __init__(self, name, peers):
         self.name = name
@@ -49,7 +63,9 @@ class Node:
         self.seen = Counter()  # Counts delivered messages by author, not clock ticks.
         self.pending = []
         self.store = {}
-        self.writes = Counter()  # Separate high-water mark for each local key.
+        self.writes = Counter()  # Largest known local counter per key.
+        self.balance = 1000
+        self.snapshots = {}
 
     def broadcast(self, kind, data):
         for outbox in self.queues.values():
@@ -105,6 +121,30 @@ class Node:
         self.broadcast("write", {"key": key, "version": version})
         return version
 
+    def transfer(self, target, amount):
+        if target not in self.queues or type(amount) is not int or not 0 < amount <= self.balance:
+            raise ValueError("invalid transfer")
+        self.balance -= amount
+        self.queues[target].put(("transfer", amount))
+        return {"balance": self.balance}
+
+    def record(self, sid, source=None):
+        if sid not in self.snapshots:
+            # Save and enqueue markers under the same lock as a transfer. Because
+            # each channel is FIFO, no later transfer can overtake this marker.
+            self.snapshots[sid] = Snapshot(self.balance, self.queues)
+            self.broadcast("marker", sid)
+        if source is not None:
+            self.snapshots[sid].open_channels.discard(source)
+
+    def credit(self, source, amount):
+        if type(amount) is not int or amount <= 0:
+            raise ValueError("invalid amount")
+        self.balance += amount
+        for snapshot in self.snapshots.values():
+            if source in snapshot.open_channels:
+                snapshot.in_flight[source].append(amount)
+
     def receive(self, packet):
         source, seq = packet["source"], packet["seq"]
         if source not in self.queues or type(seq) is not int or seq <= 0:
@@ -120,6 +160,10 @@ class Node:
             self.deliver_ready()
         elif kind == "write":
             self.save_version(data["key"], data["version"])
+        elif kind == "transfer":
+            self.credit(source, data)
+        elif kind == "marker":
+            self.record(data, source)
         else:
             raise ValueError("unknown packet kind")
         self.received[source] = seq
@@ -138,6 +182,19 @@ class Node:
                 return 200, {"versions": self.store.get(key, [])}
             if method == "PUT":
                 return 200, self.put(key, body["value"], body.get("context", {}))
+        if method == "GET" and path == "/balance":
+            return 200, {"balance": self.balance}
+        if method == "POST" and path == "/transfer":
+            return 200, self.transfer(body["to"], body["amount"])
+        if method == "POST" and path == "/snapshot":
+            sid = uuid.uuid4().hex
+            self.record(sid)
+            return 200, {"id": sid}
+        if method == "GET" and path.startswith("/snapshot/"):
+            snapshot = self.snapshots.get(path[len("/snapshot/"):])
+            if snapshot is None:
+                return 404, {"error": "unknown snapshot"}
+            return 200, snapshot.result()
         if method == "POST" and path == "/peer":
             return self.receive(body)
         return 404, {"error": "unknown route"}
