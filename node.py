@@ -39,6 +39,7 @@ class Node:
         self.queues = {peer: SimpleQueue() for peer in peers}
         self.received = Counter()
         self.lamport = 0
+        self.vc = Counter()
         self.log = []
 
     def broadcast(self, kind, data):
@@ -49,7 +50,9 @@ class Node:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
         self.lamport += 1
-        message = {"from": self.name, "text": text, "lamport": self.lamport}
+        self.vc[self.name] += 1
+        message = {"from": self.name, "text": text,
+                   "lamport": self.lamport, "vc": dict(self.vc)}
         self.log.append(message)
         self.broadcast("chat", message)
         return message
@@ -66,6 +69,9 @@ class Node:
         kind, data = packet["kind"], packet["data"]
         if kind == "chat":
             self.lamport = max(self.lamport, data["lamport"]) + 1
+            for node, count in data["vc"].items():
+                self.vc[node] = max(self.vc[node], count)
+            self.vc[self.name] += 1
             self.log.append(data)
         else:
             raise ValueError("unknown packet kind")
