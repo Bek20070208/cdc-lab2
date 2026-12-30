@@ -48,6 +48,8 @@ class Node:
         self.log = []
         self.seen = Counter()  # Counts delivered messages by author, not clock ticks.
         self.pending = []
+        self.store = {}
+        self.writes = Counter()  # Separate high-water mark for each local key.
 
     def broadcast(self, kind, data):
         for outbox in self.queues.values():
@@ -82,6 +84,27 @@ class Node:
             self.log.append(message)
             self.seen[message["from"]] += 1
 
+    def save_version(self, key, version):
+        """Keep exactly the maximal versions. Replication never ticks a clock."""
+        versions = self.store.get(key, [])
+        vc = version["vc"]
+        if any(covered(vc, old["vc"]) for old in versions):
+            return  # An equal or later version is already here.
+        self.writes[key] = max(self.writes[key], vc.get(self.name, 0))
+        concurrent = [old for old in versions if not covered(old["vc"], vc)]
+        self.store[key] = concurrent + [version]
+
+    def put(self, key, value, context):
+        if not isinstance(context, dict) or any(type(v) is not int or v < 0 for v in context.values()):
+            raise ValueError("invalid context")
+        # Use only the client's observations. A different local version may be concurrent.
+        vc = dict(context)
+        vc[self.name] = max(self.writes[key], vc.get(self.name, 0)) + 1
+        version = {"value": value, "vc": vc}
+        self.save_version(key, version)
+        self.broadcast("write", {"key": key, "version": version})
+        return version
+
     def receive(self, packet):
         source, seq = packet["source"], packet["seq"]
         if source not in self.queues or type(seq) is not int or seq <= 0:
@@ -95,6 +118,8 @@ class Node:
         if kind == "chat":
             self.pending.append(data)
             self.deliver_ready()
+        elif kind == "write":
+            self.save_version(data["key"], data["version"])
         else:
             raise ValueError("unknown packet kind")
         self.received[source] = seq
@@ -107,6 +132,12 @@ class Node:
             return 200, {"messages": self.log.copy()}
         if method == "POST" and path == "/say":
             return 200, self.say(body["text"])
+        if path.startswith("/kv/") and len(path) > 4:
+            key = path[4:]
+            if method == "GET":
+                return 200, {"versions": self.store.get(key, [])}
+            if method == "PUT":
+                return 200, self.put(key, body["value"], body.get("context", {}))
         if method == "POST" and path == "/peer":
             return self.receive(body)
         return 404, {"error": "unknown route"}
